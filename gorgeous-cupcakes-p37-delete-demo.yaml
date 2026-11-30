@@ -1,0 +1,21 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: ICTCLD505 Part 3.7 stack deletion demonstration
+
+# Use a separate stack called gorgeous-cupcakes-p37-demo.
+# Pass the VpcId output from gorgeous-cupcakes-p3 as DemoVpcId.
+# Once the demo stack reaches CREATE_COMPLETE, delete that demo stack.
+# Keep its stack ID to retrieve the DELETE_COMPLETE event after deletion.
+
+Parameters:
+  DemoVpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Existing VPC ID from the Part 3 application stack.
+
+Resources:
+  DeletionDemoRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref DemoVpcId
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-routes'

@@ -1,0 +1,592 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: ICTCLD505 AT2 Part 3 - automated Gorgeous Cupcakes deployment on EC2 and private MySQL RDS
+
+# Part 3.3(a)-(b) stack update
+# Apply this template to the existing gorgeous-cupcakes-p3 stack as a change set.
+# Keep the deployed parameter values. The preview should show a tag-only change
+# to CupcakesWebHost and an added AssessmentRouteTable. Check the EC2 change
+# says Replacement: False before you execute it.
+
+Parameters:
+  # I use 10.30.0.0/16 for this VPC. If I change it, all three subnets must fit inside it.
+  VpcCidr:
+    Type: String
+    Default: 10.30.0.0/16
+    Description: IPv4 CIDR for the Part 3 VPC.
+
+  # This is the public subnet for my web server. I keep it separate from the two database subnets.
+  FrontendSubnetCidr:
+    Type: String
+    Default: 10.30.10.0/24
+    Description: IPv4 CIDR for the public web subnet.
+
+  # I use this range for the first private RDS subnet.
+  BackendSubnetACidr:
+    Type: String
+    Default: 10.30.20.0/24
+    Description: IPv4 CIDR for the first private database subnet.
+
+  # I use a different range for the second private RDS subnet so the two ranges do not overlap.
+  BackendSubnetBCidr:
+    Type: String
+    Default: 10.30.21.0/24
+    Description: IPv4 CIDR for the second private database subnet.
+
+  # Use your current internet-facing IPv4 address, for example 203.0.113.10/32.
+  # This controls optional SSH and also HTTPS when WebAccessCidr is blank.
+  AdminAccessCidr:
+    Type: String
+    AllowedPattern: '^([0-9]{1,3}\.){3}[0-9]{1,3}/32$'
+    ConstraintDescription: Enter a public IPv4 address followed by /32.
+    Description: Administrator public IPv4 CIDR for optional SSH diagnostics.
+
+  # If the demo browser is on a different internet connection, enter its own
+  # public IPv4 address with /32. Update the stack if the allowed address changes.
+  WebAccessCidr:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(([0-9]{1,3}\.){3}[0-9]{1,3}/32)?$'
+    ConstraintDescription: Enter a public IPv4 address followed by /32, or leave blank.
+    Description: Browser egress IPv4 CIDR for HTTPS. A blank value uses AdminAccessCidr.
+
+  # I use the Amazon Linux 2023 x86-64 image. If I change it, I enter its Parameter Store path.
+  WebAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Public Parameter Store path for the Amazon Linux 2023 x86-64 AMI.
+
+  # I start with t3.medium. If the lab does not allow it, I choose another x86-64 instance type.
+  WebInstanceType:
+    Type: String
+    Default: t3.medium
+    Description: x86-64 web host instance type supported by the Learner Lab.
+
+  # I use vockey if I have its private key and the key pair exists in this AWS Region.
+  WebKeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: vockey
+    Description: The existing EC2 key pair for host administration.
+
+  # Use the EC2 instance profile name. Its role needs permission to read both
+  # generated Secrets Manager secrets during first boot.
+  WebInstanceProfile:
+    Type: String
+    Default: LabInstanceProfile
+    AllowedPattern: '^[A-Za-z0-9_+=,.@-]+$'
+    Description: Existing EC2 instance profile with secretsmanager:GetSecretValue for the stack's secrets.
+
+  # Let RDS choose an identifier unless the deployment needs a specific name.
+  DatabaseIdentifier:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([a-z][a-z0-9]*(-[a-z0-9]+)*)?$'
+    MaxLength: 63
+    Description: Optional RDS instance identifier. Leave blank to use a generated name.
+
+  # I check which MySQL versions are available for my RDS instance class, then enter the exact version.
+  DatabaseEngineVersion:
+    Type: String
+    Default: '8.4.13'
+    AllowedPattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+    Description: An orderable MySQL version for the selected region and instance class.
+
+  # I use db.t4g.micro if it supports my MySQL version and gp3 storage in this Region.
+  DatabaseInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    Description: RDS instance class for the MySQL database.
+
+  # I start with 20 GiB of storage for this lab database.
+  DatabaseStorageGiB:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    Description: Allocated RDS gp3 storage in GiB.
+
+  # I use admin for the RDS administrator, the same name I used in Part 2.
+  DatabaseAdminUser:
+    Type: String
+    Default: admin
+    AllowedPattern: '^[A-Za-z][A-Za-z0-9]*$'
+    MaxLength: 16
+    Description: MySQL administrator username.
+
+Conditions:
+  HasWebAccessCidr: !Not [!Equals [!Ref WebAccessCidr, '']]
+  HasDatabaseIdentifier: !Not [!Equals [!Ref DatabaseIdentifier, '']]
+
+# These are the AWS resources I need for the web server and the private database.
+Resources:
+  # I create a VPC for the web server and the private database subnets.
+  StagingVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-vpc'
+
+  # This is the internet gateway for the public web subnet.
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-igw'
+
+  # I attach the internet gateway to the VPC before adding the public route.
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      InternetGatewayId: !Ref InternetGateway
+      VpcId: !Ref StagingVpc
+
+  # I put the web server in this subnet and let it get a public IPv4 address.
+  FrontendSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref StagingVpc
+      CidrBlock: !Ref FrontendSubnetCidr
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-frontend'
+
+  # I use this route table for the public subnet.
+  FrontendRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref StagingVpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-frontend-rt'
+
+  # I send internet traffic from the public subnet through the internet gateway.
+  FrontendInternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref FrontendRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  # Temporary VPC route table for the Part 3.3 add and remove demonstration.
+  # This table has no subnet associations.
+  AssessmentRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref StagingVpc
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-assessment-routes'
+
+  # I link the public route table to the web subnet.
+  FrontendRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref FrontendSubnet
+      RouteTableId: !Ref FrontendRouteTable
+
+  # I use this private subnet as the first location in the RDS subnet group.
+  BackendSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref StagingVpc
+      CidrBlock: !Ref BackendSubnetACidr
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-backend-a'
+
+  # I put the second private RDS subnet in a different Availability Zone.
+  BackendSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref StagingVpc
+      CidrBlock: !Ref BackendSubnetBCidr
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-backend-b'
+
+  # Browser traffic and optional SSH can use different public egress addresses.
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTPS from the demo browser and SSH from the administrator.
+      VpcId: !Ref StagingVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !If [HasWebAccessCidr, !Ref WebAccessCidr, !Ref AdminAccessCidr]
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref AdminAccessCidr
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-web-sg'
+
+  # I allow MySQL traffic on port 3306 from the web server's security group.
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow MySQL traffic from the web tier.
+      VpcId: !Ref StagingVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref WebSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-db-sg'
+
+  # I give RDS two private subnets in different Availability Zones for its subnet group.
+  DatabaseSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Private subnets for the Gorgeous Cupcakes database.
+      SubnetIds:
+        - !Ref BackendSubnetA
+        - !Ref BackendSubnetB
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-db-subnets'
+
+  # Secrets Manager generates separate credentials for database setup and the PHP application.
+  DatabaseAdminSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Generated RDS administrator credential for provisioning the database.
+      GenerateSecretString:
+        SecretStringTemplate: !Sub '{"username":"${DatabaseAdminUser}"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  DatabaseAppSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Generated password for the limited cupcakes_app database user.
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"cupcakes_app"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  # RDS receives the generated administrator password through a dynamic reference.
+  CupcakesDatabase:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: !If [HasDatabaseIdentifier, !Ref DatabaseIdentifier, !Ref 'AWS::NoValue']
+      DBInstanceClass: !Ref DatabaseInstanceClass
+      DBSubnetGroupName: !Ref DatabaseSubnetGroup
+      Engine: mysql
+      EngineVersion: !Ref DatabaseEngineVersion
+      Port: 3306
+      AllocatedStorage: !Ref DatabaseStorageGiB
+      StorageType: gp3
+      StorageEncrypted: true
+      BackupRetentionPeriod: 0
+      MultiAZ: false
+      PubliclyAccessible: false
+      MasterUsername: !Ref DatabaseAdminUser
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DatabaseAdminSecret}:SecretString:password}}'
+      VPCSecurityGroups:
+        - !Ref DatabaseSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-mysql'
+
+  # Wait for successful application bootstrapping before completing stack creation.
+  CupcakesWebHost:
+    Type: AWS::EC2::Instance
+    DependsOn:
+      - FrontendInternetRoute
+      - FrontendRouteTableAssociation
+    CreationPolicy:
+      ResourceSignal:
+        Count: 1
+        Timeout: PT25M
+    Properties:
+      ImageId: !Ref WebAmi
+      InstanceType: !Ref WebInstanceType
+      KeyName: !Ref WebKeyName
+      IamInstanceProfile: !Ref WebInstanceProfile
+      SubnetId: !Ref FrontendSubnet
+      SecurityGroupIds:
+        - !Ref WebSecurityGroup
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-web-v2'
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          umask 077
+
+          phase='starting bootstrap'
+          work=''
+          finish() {
+              result=$?
+              if [[ -n "$work" ]]; then rm -rf -- "$work"; fi
+              if (( result != 0 )); then
+                  printf 'Gorgeous Cupcakes setup failed while %s (exit %s).\n' "$phase" "$result" >&2
+              fi
+              /opt/aws/bin/cfn-signal -e "$result" --stack '${AWS::StackName}' \
+                  --resource CupcakesWebHost --region '${AWS::Region}'
+          }
+          trap finish EXIT
+          work=$(mktemp -d /run/gorgeous-cupcakes.XXXXXXXX)
+          region='${AWS::Region}'
+          db_host='${CupcakesDatabase.Endpoint.Address}'
+          db_port='${CupcakesDatabase.Endpoint.Port}'
+          database='gorgeouscupcakes'
+          site=/var/www/gorgeous-cupcakes
+          config=/etc/gorgeous-cupcakes
+
+          phase='installing Apache, PHP and the database client'
+          dnf install -y aws-cfn-bootstrap awscli-2 httpd mod_ssl openssl \
+              php8.3 php8.3-fpm php8.3-mysqlnd mariadb1011 unzip
+
+          phase='downloading the GitHub release and the RDS trust bundle'
+          # The same release URL as Elan's Part 2 EC2 template.
+          curl -fsSL --retry 5 --max-time 90 \
+              https://github.com/elankayer/goshop/archive/refs/tags/folders.zip \
+              -o "$work/app.zip"
+          unzip -q "$work/app.zip" -d "$work/source"
+          source="$work/source/goshop-folders/gorgeouscupcakes-main"
+          seed="$source/gorgeouscupcakes_v1.sql"
+          [[ -f "$seed" && -f "$source/index.php" && -f "$source/view/login_form.php" ]]
+          curl -fsSL --retry 5 --max-time 60 \
+              https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \
+              -o "$work/rds-ca.pem"
+
+          phase='identifying the EC2 public and private IPs'
+          metadata=http://169.254.169.254/latest
+          token=$(curl -fsS --retry 3 --max-time 5 -X PUT \
+              -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' "$metadata/api/token")
+          public_ip=$(curl -fsS --retry 3 --max-time 5 \
+              -H "X-aws-ec2-metadata-token: $token" "$metadata/meta-data/public-ipv4")
+          private_ip=$(curl -fsS --retry 3 --max-time 5 \
+              -H "X-aws-ec2-metadata-token: $token" "$metadata/meta-data/local-ipv4")
+          ipv4_pattern='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+          [[ "$public_ip" =~ $ipv4_pattern && "$private_ip" =~ $ipv4_pattern ]]
+
+          phase='reading both generated secrets with the EC2 instance role'
+          aws secretsmanager get-secret-value --region "$region" \
+              --secret-id '${DatabaseAdminSecret}' --query SecretString \
+              --output text --no-cli-pager > "$work/admin.json"
+          aws secretsmanager get-secret-value --region "$region" \
+              --secret-id '${DatabaseAppSecret}' --query SecretString \
+              --output text --no-cli-pager > "$work/app.json"
+          # Keep temporary credentials in root-only files on /run.
+          python3 - "$work" "$db_host" "$db_port" "$database" <<'PYTHON'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          work = Path(sys.argv[1])
+          for name in ("admin", "app"):
+              credentials = json.loads((work / f"{name}.json").read_text())
+              username = credentials["username"]
+              password = credentials["password"]
+              if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,31}", username):
+                  raise SystemExit("Unexpected database username format")
+              if not re.fullmatch(r"[A-Za-z0-9]{32}", password):
+                  raise SystemExit("Unexpected database password format")
+              if name == "admin":
+                  (work / "admin.cnf").write_text(f"[client]\nuser={username}\npassword={password}\n")
+              else:
+                  (work / "app-password").write_text(password)
+                  credentials.update(host=sys.argv[2], port=int(sys.argv[3]), database=sys.argv[4])
+                  (work / "database.json").write_text(json.dumps(credentials) + "\n")
+          PYTHON
+
+          mysql_admin() {
+              mariadb --defaults-extra-file="$work/admin.cnf" --host="$db_host" --port="$db_port" \
+                  --connect-timeout=5 --ssl-ca="$work/rds-ca.pem" --ssl-verify-server-cert "$@"
+          }
+
+          phase='waiting for the private RDS connection'
+          for attempt in {1..30}; do
+              if mysql_admin --execute='SELECT 1' > /dev/null 2>"$work/mysql-error"; then break; fi
+              if (( attempt == 30 )); then cat "$work/mysql-error" >&2; exit 1; fi
+              sleep 10
+          done
+
+          phase='importing the GitHub database seed and creating the app database user'
+          schema_exists=$(mysql_admin --batch --skip-column-names \
+              --execute="SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='$database';")
+          if [[ "$schema_exists" == 0 ]]; then
+              mysql_admin < "$seed"
+              # The source dump provides a publicly documented demo login. Use app sign-up instead.
+              mysql_admin --database="$database" <<'SQL'
+          DELETE FROM user WHERE userID = 1 AND username = 'admin' AND email = 'test@test.com';
+          SQL
+          fi
+          app_password=$(cat "$work/app-password")
+          # The SQL client can echo failed statements, so contain credential-bearing output.
+          if ! mysql_admin > "$work/user-setup.log" 2>&1 <<SQL
+          CREATE USER IF NOT EXISTS 'cupcakes_app'@'$private_ip' IDENTIFIED BY '$app_password' REQUIRE SSL;
+          ALTER USER 'cupcakes_app'@'$private_ip' IDENTIFIED BY '$app_password' REQUIRE SSL;
+          GRANT SELECT, INSERT, UPDATE, DELETE ON $database.* TO 'cupcakes_app'@'$private_ip';
+          SQL
+          then
+              printf '%s\n' 'Could not configure the application database user.' >&2
+              exit 1
+          fi
+          unset app_password
+          rm -f -- "$work/admin.cnf" "$work/admin.json" "$work/app.json" "$work/app-password"
+
+          phase='installing the PHP application and RDS connection configuration'
+          install -d -m 0755 "$site"
+          cp -R "$source/index.php" "$source/controller" "$source/model" "$source/view" "$site/"
+          find "$site" -type d -exec chmod 0755 {} +
+          find "$site" -type f -exec chmod 0644 {} +
+          chgrp apache "$site/view/images"
+          chmod 2775 "$site/view/images"
+          install -d -o root -g apache -m 0750 "$config"
+          install -o root -g apache -m 0640 "$work/database.json" "$config/database.json"
+          install -o root -g apache -m 0640 "$work/rds-ca.pem" "$config/rds-ca.pem"
+
+          # Replace the upstream localhost connection. The app uses the restricted database user.
+          cat > "$site/model/database.php" <<'PHP'
+          <?php
+          try {
+              $settings = json_decode(
+                  file_get_contents('/etc/gorgeous-cupcakes/database.json'), true, 512, JSON_THROW_ON_ERROR
+              );
+              $dsn = sprintf('mysql:host=%s;port=%d;dbname=%s;charset=utf8mb4',
+                  $settings['host'], $settings['port'], $settings['database']);
+              $conn = new PDO($dsn, $settings['username'], $settings['password'], [
+                  PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                  PDO::MYSQL_ATTR_SSL_CA => '/etc/gorgeous-cupcakes/rds-ca.pem',
+                  PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true,
+              ]);
+          } catch (Throwable $error) {
+              error_log('Gorgeous Cupcakes: unable to connect to RDS.');
+              http_response_code(503);
+              exit('Database connection unavailable.');
+          }
+          PHP
+
+          cat > "$site/health.php" <<'PHP'
+          <?php
+          require __DIR__ . '/model/database.php';
+          $conn->query('SELECT COUNT(*) FROM product')->fetchColumn();
+          header('Content-Type: text/plain');
+          echo "Gorgeous Cupcakes database is ready\n";
+          PHP
+          chmod 0644 "$site/health.php"
+          find "$site" -type f -name '*.php' -print0 | xargs -0 -r -n1 php -l > /dev/null
+
+          phase='configuring HTTPS and starting the web application'
+          crt=/etc/pki/tls/certs/gorgeous-cupcakes.crt
+          key=/etc/pki/tls/private/gorgeous-cupcakes.key
+          openssl req -x509 -nodes -newkey rsa:2048 -sha256 -days 30 \
+              -subj "/CN=$public_ip" -addext "subjectAltName=IP:$public_ip" \
+              -addext 'basicConstraints=critical,CA:FALSE' \
+              -keyout "$key" -out "$crt" 2>"$work/openssl.log" || { cat "$work/openssl.log" >&2; exit 1; }
+          chmod 0644 "$crt"
+          cat > /etc/httpd/conf.d/ssl.conf <<APACHE
+          Listen 443 https
+          <VirtualHost *:443>
+              ServerName $public_ip
+              DocumentRoot "$site"
+              DirectoryIndex index.php
+              SSLEngine on
+              SSLProtocol -all +TLSv1.2 +TLSv1.3
+              SSLCertificateFile "$crt"
+              SSLCertificateKeyFile "$key"
+              <Directory "$site">
+                  Options -Indexes
+                  AllowOverride None
+                  Require all granted
+              </Directory>
+              <Directory "$site/model">
+                  Require all denied
+              </Directory>
+              <Directory "$site/view/images">
+                  Options -Indexes -ExecCGI
+                  <FilesMatch "(?i)^(?![a-z0-9_-]+\.(?:jpe?g|png|gif|ico)$).+">
+                      Require all denied
+                  </FilesMatch>
+              </Directory>
+          </VirtualHost>
+          APACHE
+          if [[ $(getenforce) == Enforcing ]]; then
+              restorecon -RF "$site" "$crt" "$key"
+              chcon -t httpd_sys_rw_content_t "$site/view/images"
+              chcon -R -t httpd_config_t "$config"
+              setsebool -P httpd_can_network_connect_db on
+          fi
+          apachectl configtest
+          systemctl enable php-fpm httpd
+          systemctl start php-fpm
+          systemctl restart httpd
+
+          phase='checking the HTTPS login and live PHP-to-RDS query'
+          web_check() {
+              curl -fsS --retry 4 --retry-connrefused --max-time 10 \
+                  --cacert "$crt" --connect-to "$public_ip:443:127.0.0.1:443" \
+                  "https://$public_ip/$1"
+          }
+          web_check view/login_form.php > "$work/login.html"
+          grep -Fq 'Gorgeous Cupcakes' "$work/login.html"
+          web_check health.php | grep -Fx 'Gorgeous Cupcakes database is ready'
+          openssl x509 -in "$crt" -noout -fingerprint -sha256
+
+# I use these values to find the resources and check the deployment.
+Outputs:
+  # I use this ID to find the Part 3 VPC in the AWS console.
+  VpcId:
+    Description: ID of the Part 3 VPC.
+    Value: !Ref StagingVpc
+
+  # I use this ID to find the subnet that hosts my web server.
+  FrontendSubnetId:
+    Description: Public subnet hosting the web tier.
+    Value: !Ref FrontendSubnet
+
+  # I use this ID to find the EC2 web server and check its status.
+  WebInstanceId:
+    Description: EC2 instance ID of the web host.
+    Value: !Ref CupcakesWebHost
+
+  # I use this public IP to connect to the web server from my computer.
+  WebPublicIPv4:
+    Description: Public IPv4 address of the web host.
+    Value: !GetAtt CupcakesWebHost.PublicIp
+
+  # The lab uses a self-signed HTTPS certificate. A browser trust warning is
+  # expected. The SHA-256 fingerprint is printed in the cloud-init output log.
+  WebApplicationUrl:
+    Description: Gorgeous Cupcakes login page over HTTPS from the allowed browser IP.
+    Value: !Sub 'https://${CupcakesWebHost.PublicIp}/view/login_form.php'
+
+  # This check confirms that PHP can query the private RDS product table.
+  WebHealthUrl:
+    Description: HTTPS health check that queries the RDS product table through PHP.
+    Value: !Sub 'https://${CupcakesWebHost.PublicIp}/health.php'
+
+  # I use this private hostname when connecting to MySQL from the web server.
+  DatabaseEndpoint:
+    Description: Private MySQL hostname for the web tier.
+    Value: !GetAtt CupcakesDatabase.Endpoint.Address
+
+  # I use this port with the database hostname when setting up the MySQL connection.
+  DatabasePort:
+    Description: Port for the private MySQL connection.
+    Value: !GetAtt CupcakesDatabase.Endpoint.Port
