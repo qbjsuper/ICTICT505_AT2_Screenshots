@@ -8,23 +8,13 @@ This walkthrough assumes Elan accepts the combined CloudFormation approach for P
 
 | Where | What to do there |
 | --- | --- |
-| AWS CloudShell | Run the AWS CLI for Parameter Store, CloudFormation, EC2 and RDS. |
-| Windows PowerShell | Find your public IPv4, extract the package, transfer the files and open SSH. |
-| EC2 SSH session | Check the PHP runtime, initialise MySQL and run the website installer. |
-| Windows browser | Verify the HTTPS site, sign-in, products and image upload. |
+| AWS CloudShell | Run the AWS CLI, upload the deployment files, and use SCP and SSH to reach EC2. |
+| EC2 SSH session inside CloudShell | Check PHP, initialise MySQL, install the website, and verify Apache HTTPS. |
+| Classroom PC | Extract the package, upload files in the browser, and verify the running website. |
 
 ## A1. Prepare the files and check the lab
 
-Download [gorgeous-cupcakes-p3-foundation.yaml](https://chatgpt.com/library?file_id=libfile_f4458eca607081918b2862d64c0c89cd&account_id=personal) and the [Part 2 deployment package](https://chatgpt.com/library?file_id=libfile_2a52c1603a38819199a032ec00d50301&account_id=personal). Keep the ZIP and your matching Learner Lab PEM key on Windows. Start the Learner Lab, select **US East (N. Virginia)** in the AWS console and open **CloudShell → Actions → Upload file**. Upload the YAML.
-
-**Windows PowerShell**
-
-~~~powershell
-$ClientIp = (Invoke-RestMethod -Uri 'https://checkip.amazonaws.com').Trim()
-"$ClientIp/32"
-~~~
-
-`Invoke-RestMethod` asks AWS for the public IPv4 seen from Windows. `Trim()` drops trailing whitespace and the second line prints the single-address CIDR. Use this value for `AdminAccessCidr`. Check again if your network or VPN changes. Use the same Windows connection for SSH and the website because the installer limits web access to the SSH source address.
+Download [gorgeous-cupcakes-p3-foundation.yaml](https://chatgpt.com/library?file_id=libfile_f4458eca607081918b2862d64c0c89cd&account_id=personal) and the [Part 2 deployment package](https://chatgpt.com/library?file_id=libfile_2a52c1603a38819199a032ec00d50301&account_id=personal). Keep the ZIP and matching Learner Lab PEM key available. In A5 you can reuse the matching PEM already uploaded for Part 2. Start the Learner Lab, select **US East (N. Virginia)** in the AWS console and open **CloudShell → Actions → Upload file**. Upload the YAML.
 
 **AWS CloudShell**
 
@@ -57,6 +47,12 @@ aws ec2 describe-availability-zones --region "$AWS_REGION" \
 ~~~
 
 This lists available AZs. Expect at least two. The database subnet group uses two private subnets in different AZs, and RDS launches one Single-AZ instance.
+
+~~~bash
+curl -4fsS --max-time 10 https://checkip.amazonaws.com/
+~~~
+
+Run this in **CloudShell**. It shows the outbound IPv4 seen by the IP-check service for this session. In A3, append `/32` and use it as `AdminAccessCidr` for SSH and the HTTP bootstrap check. The classroom browser has a separate access check in A8. If you change CloudShell sessions, check the outbound address again.
 
 ## A2. Select the MySQL version and prepare the password parameter
 
@@ -109,13 +105,13 @@ aws cloudformation validate-template --region "$AWS_REGION" \
 `file://` loads the local YAML for validation. The query prints the template parameters and defaults. Expect inputs including `AdminAccessCidr`, `DatabaseEngineVersion` and `DatabaseIdentifier`. This validation creates no AWS resources.
 
 ~~~bash
-read -r -p 'Enter your Windows public IPv4 with /32: ' ADMIN_CIDR
+read -r -p 'Enter the CloudShell outbound IPv4 from A1 with /32: ' ADMIN_CIDR
 read -r -p 'Enter the exact MySQL version from A2: ' DB_ENGINE_VERSION
 STACK_NAME=ICTCLD505-P3-PathA
 DB_IDENTIFIER=ictcld505-p3-patha-mysql
 ~~~
 
-The two prompts store the CIDR and engine version. The assignments set a stack name and an RDS identifier. The RDS identifier intentionally differs from the YAML default `ictcld505-p3-mysql` so you can show Elan a clear runtime override. Choose a unique stack name and DB identifier if these values already belong to other work.
+The first prompt stores the single-address CIDR for CloudShell SSH. The second stores the MySQL engine version. The assignments set a stack name and an RDS identifier. The RDS identifier intentionally differs from the YAML default `ictcld505-p3-mysql` so you can show Elan a clear runtime override. Choose a unique stack name and DB identifier if these values already belong to other work.
 
 ~~~bash
 aws cloudformation deploy --region "$AWS_REGION" \
@@ -182,44 +178,71 @@ This reads the boot log for the correct EC2 instance. On your first SCP or SSH c
 
 **Evidence** · `AT2_P03_Q02_A02_Private_Single_AZ_RDS.png`. Show the deployed RDS settings and engine version.
 
-## A5. Transfer the Part 2 files and open SSH
+## A5. Transfer the files and open SSH from CloudShell
 
-**Windows PowerShell** · Start in the folder containing `ICTCLD505_Part2_Deployment_Package.zip`.
-
-~~~powershell
-$PackageZip = Join-Path (Get-Location).Path 'ICTCLD505_Part2_Deployment_Package.zip'
-$PackageFolder = Join-Path (Get-Location).Path 'cupcakes-part2-package'
-Expand-Archive -LiteralPath $PackageZip -DestinationPath $PackageFolder -Force
-~~~
-
-`Get-Location` gets your current folder and `Join-Path` builds the paths to the ZIP and extraction folder. `Expand-Archive` extracts the SQL file, adapted website ZIP and installer. `-Force` refreshes the extracted files if you ran this before. Expect a quiet return to PowerShell.
-
-~~~powershell
-$LabKey = "$env:USERPROFILE\Downloads\labsuser.pem"
-$WebPublicIp = Read-Host 'Enter the EC2 public IPv4 from A4'
-Get-Item -LiteralPath $LabKey | Select-Object Name, Length
-~~~
-
-The first line selects the PEM file for the key pair you checked in A1. Change the path if needed. `Read-Host` stores the EC2 public IPv4 in this shell. Enter the address only. `Get-Item` verifies the key file exists and `Select-Object` displays its name and size without reading the key contents.
-
-~~~powershell
-$RemoteHome = "ec2-user@{0}:~/" -f $WebPublicIp
-scp -i "$LabKey" "$PackageFolder\gorgeous_cupcakes_v1.sql" "$PackageFolder\gorgeous_cupcakes_part2.zip" "$PackageFolder\setup_gorgeous_cupcakes_part2.sh" "$RemoteHome"
-~~~
-
-The formatting operator `-f` builds the destination from the EC2 address. `scp` uses `-i` to select the private key and copies the SQL file, the adapted application ZIP and the installer into the `ec2-user` home directory. Expect all three files to reach 100%. Compare the SSH host fingerprint with A4 if asked before connecting.
-
-~~~powershell
-ssh -i "$LabKey" "ec2-user@$WebPublicIp"
-~~~
-
-`ssh` uses the same key to open a shell on the Amazon Linux instance. Expect the prompt to show `ec2-user`. Run A6 and A7 in this SSH session.
+1. Extract the outer `ICTCLD505_Part2_Deployment_Package.zip` on the classroom PC.
+2. In the same standard **AWS CloudShell** environment you used to deploy, choose **Actions → Upload file**. Upload `gorgeous_cupcakes_v1.sql`, `gorgeous_cupcakes_part2.zip` and `setup_gorgeous_cupcakes_part2.sh` from the extracted folder. Upload the matching `labsuser.pem` only if it is missing from CloudShell. The guide uses the default upload location, the CloudShell home directory.
 
 ~~~bash
-curl -fsS http://127.0.0.1/health.php
+ls -lh "$HOME/labsuser.pem" \
+  "$HOME/gorgeous_cupcakes_v1.sql" "$HOME/gorgeous_cupcakes_part2.zip" \
+  "$HOME/setup_gorgeous_cupcakes_part2.sh"
 ~~~
 
-Run this on **EC2**. It requests the PHP health page through the server's own loopback address. `-f` fails on HTTP errors and `-sS` hides progress while showing failures. Expect `Apache and PHP are ready`. If it fails, check the cloud-init log in A9 before importing data.
+This checks that CloudShell has the private key and all three deployment files. Expect four filenames and their sizes. File contents stay out of the terminal output.
+
+~~~bash
+chmod 400 "$HOME/labsuser.pem"
+~~~
+
+This gives only the CloudShell file owner read permission to the key, which OpenSSH requires. Success normally returns quietly.
+
+~~~bash
+read -r -p 'Enter the Part 3 EC2 public IPv4 from A4: ' WEB_PUBLIC_IP
+~~~
+
+This saves the current Part 3 web server address. Use the public IPv4 shown for the **Part 3** web instance in A4. Enter the address without a protocol, port or `/32`.
+
+~~~bash
+ssh -4 -o ConnectTimeout=10 -i "$HOME/labsuser.pem" "ec2-user@$WEB_PUBLIC_IP"
+~~~
+
+This tests the SSH path from CloudShell and opens an EC2 shell on success. Compare a first-connection SSH host fingerprint with the same key type in the A4 EC2 boot log before accepting it. Expect an Amazon Linux banner and the `ec2-user` prompt. If it times out, use A9 to verify the stack's SSH source before proceeding.
+
+~~~bash
+exit
+~~~
+
+Run this at the **EC2** prompt after the SSH test. It closes that test session and returns you to **CloudShell**, where you uploaded the files.
+
+~~~bash
+scp -4 -o ConnectTimeout=10 -i "$HOME/labsuser.pem" \
+  "$HOME/gorgeous_cupcakes_v1.sql" \
+  "$HOME/gorgeous_cupcakes_part2.zip" \
+  "$HOME/setup_gorgeous_cupcakes_part2.sh" \
+  "ec2-user@${WEB_PUBLIC_IP}:~/"
+~~~
+
+Run this in **CloudShell**. It copies the three deployment files into the EC2 user's home directory. Expect each file to reach 100%. The PEM stays in CloudShell and is used for authentication.
+
+~~~bash
+ssh -4 -o ConnectTimeout=10 -i "$HOME/labsuser.pem" "ec2-user@$WEB_PUBLIC_IP"
+~~~
+
+This reconnects to EC2. Leave this session open for A6, A7 and the Apache checks in A8.
+
+~~~bash
+ls -lh "$HOME/gorgeous_cupcakes_v1.sql" "$HOME/gorgeous_cupcakes_part2.zip" \
+  "$HOME/setup_gorgeous_cupcakes_part2.sh"
+~~~
+
+Run this on **EC2**. Expect all three files in the EC2 user's home directory. If anything is missing, check the SCP result in CloudShell and copy the missing file before importing.
+
+~~~bash
+curl -fsS --max-time 10 http://127.0.0.1/health.php
+~~~
+
+Run this on **EC2**. It checks Apache and PHP through loopback. Expect `Apache and PHP are ready`. If it fails, check the cloud-init log in A9 before importing data.
 
 ## A6. Initialise and verify the database
 
@@ -321,31 +344,82 @@ bash -n "$HOME/setup_gorgeous_cupcakes_part2.sh" && \
   bash "$HOME/setup_gorgeous_cupcakes_part2.sh" "$RDS_ENDPOINT" "$EC2_PUBLIC_IP"
 ~~~
 
-`bash -n` checks the script's syntax. `&&` starts installation only if that check succeeds. The second `bash` passes the private RDS hostname and the EC2 public address to the tested Part 2 installer. At its hidden prompt, enter the **cupcakes_app password**. The installer checks the MySQL connection, copies the site, configures HTTPS, grants Apache write access to the image upload folder and checks the HTTPS login page. Expect `ProductCount`, `Syntax OK` and `HTTPS login page verified with a working RDS connection`. Record the printed site URL and SHA-256 fingerprint.
+`bash -n` checks the script's syntax. `&&` starts installation only if that check succeeds. The second `bash` passes the private RDS hostname and the EC2 public address to the tested Part 2 installer. At its hidden prompt, enter the **cupcakes_app password**. The installer checks the MySQL connection, copies the site, configures HTTPS, grants Apache write access to the image upload folder and checks the HTTPS login page. Expect `ProductCount`, `Syntax OK` and `HTTPS login page verified with a working RDS connection`. Record the printed site URL and SHA-256 fingerprint. If the installer reaches `Syntax OK` and the local check immediately fails on port 443, use A9 to check the listener and restart Apache. Then use A8.1 to repeat the local check.
 
-**Evidence** · `AT2_P03_Q02_A03_SQL_Seed_And_HTTPS_Installer.png`. Capture the successful check and the login-page verification without any password in view.
+**Evidence** · `AT2_P03_Q02_A03_SQL_Seed_And_HTTPS_Installer.png`. Capture the successful database check and login-page verification without any password in view. Use the A8.1 retest for the login-page evidence if the installer’s first check failed.
 
-## A8. Verify the running application
+## A8. Verify HTTPS and allow the classroom browser
 
-**Windows PowerShell** · Use a second PowerShell window and set the same key path and public IP if the original window is still in SSH.
+### A8.1. Verify the app from EC2 first
 
-~~~powershell
-$LabKey = "$env:USERPROFILE\Downloads\labsuser.pem"
-$WebPublicIp = Read-Host 'Enter the EC2 public IPv4 from A4'
-$RemoteCert = 'ec2-user@{0}:/etc/pki/tls/certs/apache-selfsigned.crt' -f $WebPublicIp
-scp -i "$LabKey" "$RemoteCert" ".\cupcakes-path-a.crt"
+**EC2 SSH session**
+
+~~~bash
+curl -fsS --max-time 10 \
+  --cacert /etc/pki/tls/certs/apache-selfsigned.crt \
+  --connect-to "$EC2_PUBLIC_IP:443:127.0.0.1:443" \
+  "https://$EC2_PUBLIC_IP/view/login_form.php" \
+  -o /tmp/cupcakes-path-a-login.html -w 'HTTP %{http_code}\n'
 ~~~
 
-The first two lines restore the Windows session values. `-f` builds the remote certificate path and `scp` copies the public certificate through the verified SSH connection. Only the public certificate is copied. Expect one completed transfer to the current folder.
+This connects to Apache on EC2's loopback address while verifying the certificate against the public IPv4 in the URL. It saves the body and prints `HTTP 200` when the login route responds successfully. If you opened a new SSH session, set `EC2_PUBLIC_IP` using the A7 prompt first. If you get a connection failure on port 443, use the listener and restart checks in A9.
 
-~~~powershell
-curl.exe --cacert ".\cupcakes-path-a.crt" -fsS "https://$WebPublicIp/view/login_form.php" -o ".\cupcakes-path-a-login.html" -w "HTTP %{http_code}\n"
-Select-String -LiteralPath ".\cupcakes-path-a-login.html" -Pattern 'Please login to continue.' -SimpleMatch
+~~~bash
+grep -F 'Please login to continue.' /tmp/cupcakes-path-a-login.html
 ~~~
 
-`curl.exe` uses the copied certificate to verify HTTPS, saves the login page and prints the HTTP status. `Select-String` looks for the expected login text. Expect `HTTP 200` and a matching line. The login route requires a working PHP database connection.
+This looks for the expected login-page text in the HTTPS response. Expect the line that contains it. The login page opens a PHP database connection before rendering.
 
-From the same Windows connection, open `https://EC2_PUBLIC_IP/` in a browser using the actual address. The lab certificate is self-signed. Compare its fingerprint with the installer output before proceeding through the browser's trust prompt.
+~~~bash
+openssl x509 -in /etc/pki/tls/certs/apache-selfsigned.crt -noout -fingerprint -sha256
+~~~
+
+This prints the lab site's certificate fingerprint from EC2. Keep the value handy to compare with the certificate shown in the browser's trust prompt.
+
+### A8.2. Identify and allow the browser address
+
+The installer sets Apache's `Require ip` to the source of your SSH connection. With CloudShell, the classroom browser may use a different address. **Use the address Apache records for the request to the website.** During Part 2, the address recorded for the classroom request differed from the browser's IP-check result. Keep `AdminAccessCidr` set for CloudShell SSH.
+
+1. On the classroom PC, open `https://EC2_PUBLIC_IP/view/login_form.php` using the Part 3 public address from A4. The lab certificate is self-signed. Compare its SHA-256 fingerprint with A8.1 before proceeding through the browser's trust prompt.
+2. If the page loads, go to A8.3. If it returns **403**, start the log command below on EC2 and press **Ctrl+F5** in the classroom browser.
+
+~~~bash
+sudo tail -n 0 -F /var/log/httpd/error_log /var/log/httpd/ssl_error_log
+~~~
+
+This follows new Apache errors. Find the fresh `AH01630` entry for your browser request to `view/login_form.php`. Read the IPv4 in `[client IP:PORT]` and omit the port. Use the entry that appears as you refresh. Press **Ctrl+C** at the EC2 terminal to stop following logs. If no matching entry appears, recheck the Part 3 public IPv4 and the request before editing Apache.
+
+~~~bash
+read -r -p 'Enter the classroom IPv4 from the Apache client log: ' DEMO_BROWSER_IP
+~~~
+
+This stores the browser's source address for the targeted configuration edit. Paste only the IPv4 address.
+
+~~~bash
+if [[ "$DEMO_BROWSER_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+  sudo sed -Ei.before-classroom \
+    "s/^[[:space:]]+Require[[:space:]]+ip[[:space:]].*$/            Require ip $DEMO_BROWSER_IP/" \
+    /etc/httpd/conf.d/00-gorgeous-cupcakes.conf
+else
+  printf '%s\n' 'Enter the IPv4 from the fresh log entry before editing Apache.'
+fi
+~~~
+
+The condition checks the address format. `sed` changes the app's `Require ip` line and backs up the preceding configuration as `00-gorgeous-cupcakes.conf.before-classroom`. It normally returns quietly. The installer sets `Require local` separately, so you can still use the loopback test.
+
+~~~bash
+sudo grep -n 'Require ip' /etc/httpd/conf.d/00-gorgeous-cupcakes.conf
+~~~
+
+This prints the saved rule and its line number. Confirm that it shows the client IPv4 from the classroom request.
+
+~~~bash
+sudo apachectl configtest && sudo systemctl reload httpd
+~~~
+
+`configtest` checks the edited file. Expect `Syntax OK`. The reload applies the rule only if the configuration check passes. Refresh the classroom browser and expect the login form.
+
+### A8.3. Demonstrate the running app
 
 1. Choose **Sign up** and create a test website account.
 2. Sign in and open **View All Products**. Check that the seeded products load.
@@ -359,14 +433,18 @@ From the same Windows connection, open `https://EC2_PUBLIC_IP/` in a browser usi
 | Symptom | Check |
 | --- | --- |
 | CloudFormation fails to create the stack | Use the failure events below. Check for an unsupported MySQL class/version pair, a missing key pair, an unresolved password parameter or a duplicate DB identifier. |
-| SCP or SSH times out | Check the Windows public IP, `AdminAccessCidr`, the current web host public IP and EC2 status checks. |
-| SSH says `Permission denied (publickey)` | Check username `ec2-user`, the key pair selected in A1 and its matching PEM file. For a PEM permission error, use the Windows OpenSSH key steps in the Part 2 guide. |
+| SCP or SSH times out | Compare the current CloudShell outbound IPv4 with `AdminAccessCidr` and the Part 3 EC2 web security group's inbound TCP 22 rule. Check the EC2 public IPv4 and status in A4. |
+| SSH says `Permission denied (publickey)` | Check username `ec2-user`, the key pair selected in A1 and its matching PEM file. For a cloud key permission error, use the `chmod` step in A5. |
 | The PHP health page fails | Check the latest cloud-init log and the two services on EC2. CloudFormation can reach `CREATE_COMPLETE` before EC2 startup commands finish. |
 | MariaDB says `ERROR 1045` | Check which password the current prompt expects. MariaDB's `--user=admin` prompt expects the RDS administrator password. The Part 2 installer expects the `cupcakes_app` password. |
 | The app password is rejected after recreating EC2 | Check the new EC2 private IPv4 against the MySQL account's allowed host. Reapply A7 for the current private IPv4. |
-| HTTPS gives a certificate error | Verify the public IP and certificate copied in A8. If the public IPv4 changed, rerun the installer with the current address and recopy the certificate. |
-| HTTPS gives `403` from a different connection | The installer limits the website to the IPv4 seen in its SSH session. Check the current IP and the stack's admin CIDR. If the IP changed, update the CIDR and rerun the installer from the authorised connection before retesting. |
+| HTTPS gives a certificate error | Verify the current public IP and compare the certificate fingerprint with A8.1. If the EC2 public IPv4 changed, rerun the installer with the current address, then repeat the A8 browser check. |
+| HTTPS gives `403` from a different connection | Use the matching Apache log entry in A8.2 to verify the browser's source address and apply it to the site's `Require ip` rule. |
 | The page says `Database connection unavailable` | Check RDS is available, the application account host and password match, and the website can validate the RDS certificate. Use the A7 installer output and Apache logs to locate the failure. |
+
+### If the CloudShell SSH source changed
+
+In **CloudFormation → ICTCLD505-P3-PathA → Update**, choose the current template and set `AdminAccessCidr` to the current CloudShell outbound IPv4 with `/32`. Keep the other parameter values and review the proposed changes before applying. Wait for `UPDATE_COMPLETE`, verify TCP 22 on the web security group and repeat the SSH test in A5. If the source address is already correct, review the EC2 public IPv4 and status checks in A4.
 
 **AWS CloudShell**
 
@@ -394,6 +472,18 @@ sudo tail -n 60 /var/log/httpd/error_log
 
 `apachectl configtest` checks Apache configuration and should report `Syntax OK`. `tail` displays recent Apache errors, such as a PHP or database connection failure. Run these checks before restarting or changing the service.
 
+~~~bash
+sudo ss -ltnp 'sport = :443'
+~~~
+
+This checks for a listener on HTTPS port 443. Expect an `httpd` listener. If the installer just added SSL and there is no listener, run the restart below.
+
+~~~bash
+sudo apachectl configtest && sudo systemctl restart httpd
+~~~
+
+The first command should print `Syntax OK`. The second restarts Apache only after that check succeeds, so the service can load the SSL module and bind port 443. Check the listener again, then repeat A8.1. If the restart fails, check the Apache logs.
+
 ## A10. Demonstrate the deployment to Elan
 
 | Order | What to show | What you can say |
@@ -414,6 +504,16 @@ For **3.2**, the most direct screenshots are **A01** for the runtime values and 
 - [ ] The screenshots and template are ready to show Elan.
 
 ## A11. Clean up after sign-off
+
+If you uploaded a PEM copy to CloudShell and have finished using SSH for the lab, return to the CloudShell prompt and remove that copy.
+
+~~~bash
+rm -i -- "$HOME/labsuser.pem"
+~~~
+
+This prompts before deleting the uploaded CloudShell key file. Confirm after you finish SSH work and while you still have the original key.
+
+### Remove the Path A stack
 
 Only run this after you no longer need the stack and have saved the required evidence and data. Verify `STACK_NAME` names the Part 3 Path A stack. Deleting it removes the EC2 host and its local uploaded files. The template does not specify an RDS deletion policy, so CloudFormation normally takes a final snapshot for this standalone RDS instance. Check your Learner Lab's remaining resources and snapshots after cleanup.
 
@@ -442,6 +542,8 @@ This checks for snapshots associated with the database identifier. If a snapshot
 
 - [Part 2.5 demonstration workbook](https://chatgpt.com/library?file_id=libfile_654d3122d0d88191a2912d1caf703556&account_id=personal)
 - [AWS CloudShell getting started](https://docs.aws.amazon.com/cloudshell/latest/userguide/getting-started.html)
+- [Apache IP-based access rules](https://httpd.apache.org/docs/2.4/mod/mod_authz_host.html#reqip)
+- [Apache listener configuration](https://httpd.apache.org/docs/2.4/bind.html)
 - [AWS CLI CloudFormation deploy](https://docs.aws.amazon.com/cli/latest/reference/cloudformation/deploy.html)
 - [CloudFormation secure references](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/dynamic-references.html)
 - [CloudFormation deletion policy](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-attribute-deletionpolicy.html)
