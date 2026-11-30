@@ -1,0 +1,1 @@
+Update the part 3 yaml file to use secret manager generate and pass the password for database and get the php file directly from Elan's GitHub link in the yaml file.
